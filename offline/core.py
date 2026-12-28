@@ -1,5 +1,6 @@
 """Offline data parser and SQLite store. Never contacts Reddit."""
 import csv
+import hashlib
 import io
 import re
 import sqlite3
@@ -201,7 +202,20 @@ def import_activity(db,data):
     if not matched:
         raise ValueError("No requested communities exist in the inventory")
     imported=now()
+    digest=hashlib.sha256(data).hexdigest()
     with db:
+        # Claim the page before updating; concurrent manual and watched imports are idempotent.
+        claim=db.execute("INSERT OR IGNORE INTO activity_pages VALUES(?,?,?,?,?)",
+                         (digest,imported,len(matched),len(visible),sum(posts[k][1] for k in visible)))
+        if not claim.rowcount:
+            return dict(records=0,added=0,missing=0,activity=True,requested=0,not_visible=0,posts=0,duplicate=True)
+        for k in matched:
+            seen=int(k in visible)
+            db.execute("""INSERT INTO activity_attempts(entry_key,attempts,misses,last_visible,last_imported_at)
+                VALUES(?,1,?,?,?) ON CONFLICT(entry_key) DO UPDATE SET
+                attempts=activity_attempts.attempts+1,misses=activity_attempts.misses+excluded.misses,
+                last_visible=excluded.last_visible,last_imported_at=excluded.last_imported_at""",
+                (k,1-seen,seen,imported))
         for k in visible:
             stamp,count=posts[k]
             db.execute("""INSERT INTO activity_observations(entry_key,post_at,imported_at,source,visible_count)
@@ -322,6 +336,12 @@ CREATE TABLE IF NOT EXISTS engagement_sources(source TEXT PRIMARY KEY, imported_
 CREATE TABLE IF NOT EXISTS sidebar_evidence(entry_key TEXT PRIMARY KEY, flag TEXT NOT NULL, imported_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS activity_observations(entry_key TEXT PRIMARY KEY REFERENCES entries(key),
  post_at TEXT NOT NULL, imported_at TEXT NOT NULL, source TEXT NOT NULL, visible_count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS activity_pages(digest TEXT PRIMARY KEY, imported_at TEXT NOT NULL,
+ requested INTEGER NOT NULL, visible INTEGER NOT NULL, posts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS activity_attempts(entry_key TEXT PRIMARY KEY REFERENCES entries(key),
+ attempts INTEGER NOT NULL, misses INTEGER NOT NULL, last_visible INTEGER NOT NULL, last_imported_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS inbox_results(digest TEXT PRIMARY KEY, filename TEXT NOT NULL, received_at TEXT NOT NULL,
+ outcome TEXT NOT NULL, detail TEXT NOT NULL);
 """
 def connect(path):
     db = sqlite3.connect(path, timeout=20)
@@ -487,8 +507,10 @@ def entry_rows(db):
         if a["last_date"]>last.get(a["entry_key"],""):
             last[a["entry_key"]]=a["last_date"]
     observations={r["entry_key"]:dict(r) for r in db.execute("SELECT * FROM activity_observations")}
+    attempts={r["entry_key"]:dict(r) for r in db.execute("SELECT * FROM activity_attempts")}
     for r in rows:
         r["observation"]=observations.get(r["key"])
+        r["activity_attempt"]=attempts.get(r["key"])
         r["feeds"]=feeds.get(r["key"],[])
         r["sidebar_flag"]=flags.get(r["key"],{}).get("flag","")
         r["sidebar_imported_at"]=flags.get(r["key"],{}).get("imported_at","")
@@ -502,7 +524,7 @@ def entry_rows(db):
 
 def export_csv(db):
     out=io.StringIO()
-    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds","suggested_category","recorded_interactions","last_interaction","sidebar_flag","latest_visible_post_utc","activity_source","activity_imported_at"]
+    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds","suggested_category","recorded_interactions","last_interaction","sidebar_flag","latest_visible_post_utc","activity_source","activity_imported_at","activity_attempts","activity_misses"]
     w=csv.DictWriter(out,fieldnames=fields)
     w.writeheader()
     def safe(v):
@@ -513,6 +535,8 @@ def export_csv(db):
                  availability=r["availability"],custom_feeds="; ".join(r["feeds"]),suggested_category=r["suggested_category"],recorded_interactions=r["recorded_interactions"],last_interaction=r["last_interaction"],sidebar_flag=r["sidebar_flag"],
                  latest_visible_post_utc=(r["observation"] or {}).get("post_at",""),
                  activity_source=(r["observation"] or {}).get("source",""),
-                 activity_imported_at=(r["observation"] or {}).get("imported_at",""))
+                 activity_imported_at=(r["observation"] or {}).get("imported_at",""),
+                 activity_attempts=(r["activity_attempt"] or {}).get("attempts",0),
+                 activity_misses=(r["activity_attempt"] or {}).get("misses",0))
         w.writerow({k:safe(v) for k,v in row.items()})
     return out.getvalue().encode("utf-8-sig")
