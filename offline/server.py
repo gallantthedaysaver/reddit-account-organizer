@@ -44,13 +44,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_bytes((ROOT/"index.html").read_bytes(),"text/html; charset=utf-8")
             if u.path in ("/ui.js","/style.css"):
                 return self.send_bytes((ROOT/u.path[1:]).read_bytes(),"text/javascript; charset=utf-8" if u.path.endswith(".js") else "text/css; charset=utf-8")
-            if u.path=="/health": return self.json({"ok":True,"version":"0.3.0"})
+            if u.path=="/health": return self.json({"ok":True,"version":"0.4.0"})
             with closing(core.connect(self.server.db_path)) as db:
                 if u.path=="/api/state":
                     feeds=[dict(r) for r in db.execute("""SELECT feeds.*,COUNT(membership.entry_key) AS count FROM feeds LEFT JOIN membership ON feeds.id=membership.feed_id GROUP BY feeds.id ORDER BY name""")]
                     counts={r[0]:r[1] for r in db.execute("SELECT kind,COUNT(*) FROM items WHERE present=1 GROUP BY kind")}
                     history=[dict(r) for r in db.execute("SELECT * FROM imports ORDER BY id DESC LIMIT 20")]
-                    return self.json({"token":TOKEN,"entries":core.entry_rows(db),"feeds":feeds,"counts":counts,"imports":history})
+                    return self.json({"token":TOKEN,"entries":core.entry_rows(db),"feeds":feeds,"counts":counts,"imports":history,"engagement_sources":[dict(r) for r in db.execute("SELECT * FROM engagement_sources ORDER BY source")]})
                 if u.path=="/api/items":
                     q=parse_qs(u.query); kind=q.get("kind",["saved post"])[0]
                     if kind not in ("saved post","saved comment","hidden post"): raise ValueError("Unknown item type")
@@ -84,12 +84,14 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path=="/api/import":
                     source=parse_qs(u.query).get("source",[""])[0]
                     return self.json(core.import_data(db,data,source))
-                if length>65536: raise ValueError("Request too large")
+                if length>(1048576 if u.path=="/api/bulk" else 65536): raise ValueError("Request too large")
                 payload=json.loads(data)
                 if not isinstance(payload,dict): raise ValueError("Expected object")
                 if u.path=="/api/entry":
                     core.update_entry(db,payload["key"],payload)
                     return self.json({"ok":True})
+                if u.path=="/api/bulk":
+                    return self.json({"updated":core.bulk_update(db,payload)})
                 if u.path=="/api/item":
                     core.update_item(db,payload["kind"],payload["id"],payload)
                     return self.json({"ok":True})
