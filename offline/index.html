@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reddit Account Organizer · Offline</title><link rel="stylesheet" href="/style.css"><script src="/ui.js" defer></script></head>
+<body>
+<header><div class="brand"><div class="mark">R</div><div><h1>Account Organizer</h1><p>Reddit · Offline workspace</p></div></div><span class="pill">LOCAL ONLY</span></header>
+<main>
+<section class="intro"><div><h2>Your account, on your terms.</h2><p>Import an account export or saved subscription list. Review changes locally before making them yourself on Reddit.</p></div><div class="actions"><label class="button primary" for="file">Import data</label><input type="file" id="file" accept=".zip,.csv,.html,.htm" hidden><a href="/export.csv" class="button">Export inventory</a></div></section>
+<div id="status" role="status"></div>
+<section id="metrics" class="metrics"></section>
+<nav class="tabs" aria-label="Workspace views"><button data-tab="entries" class="active">Subscriptions</button><button data-tab="feeds">Custom Feeds</button><button data-tab="items">Saved &amp; hidden</button><button data-tab="history">Import history</button></nav>
+<section id="entries">
+<div class="toolbar">
+<input type="search" id="search" placeholder="Search communities, notes, categories…" aria-label="Search subscriptions">
+<select id="scope" aria-label="Subscription status"><option value="subscribed">Subscribed</option><option value="all">All entries</option><option value="other">Not in latest subscription list</option></select>
+<select id="type" aria-label="Account type"><option value="">All types</option><option value="subreddit">Subreddits</option><option value="user">Followed accounts</option></select>
+<select id="nsfw" aria-label="NSFW"><option value="">Any NSFW status</option><option value="yes">Flagged NSFW</option><option value="no">Not flagged</option><option value="unknown">Unknown</option></select>
+<select id="decision" aria-label="Decision"><option value="">Any decision</option><option value="review">Review</option><option value="keep">Keep</option><option value="remove">Remove</option><option value="done">Done</option></select>
+<select id="feed" aria-label="Custom feed"><option value="">Any feed</option><option value="__none">No feed</option></select>
+<select id="sort" aria-label="Sort"><option value="name">Name A–Z</option><option value="date">Oldest known post</option><option value="unknown">Unknown activity first</option></select>
+</div>
+<div class="tablewrap"><table><thead><tr><th>Name</th><th>NSFW</th><th>Category</th><th>Custom Feeds</th><th>Last post</th><th>Status</th><th>Decision</th><th>Review</th></tr></thead><tbody id="entryRows"></tbody></table></div><div class="pagination" id="entryPages"></div>
+</section>
+<section id="feeds" hidden><div id="feedCards" class="feedcards"></div></section>
+<section id="items" hidden><div class="toolbar"><select id="itemKind" aria-label="Item type"><option>saved post</option><option>saved comment</option><option>hidden post</option></select><input type="search" id="itemSearch" placeholder="Search URL, ID, notes…" aria-label="Search content"><select id="itemDecision" aria-label="Item decision"><option value="">All decisions</option><option>review</option><option>keep</option><option>remove</option><option>done</option></select></div><div class="tablewrap"><table><thead><tr><th>Link / ID</th><th>Category</th><th>Decision</th><th>Review</th></tr></thead><tbody id="itemRows"></tbody></table></div><div id="itemPages" class="pagination"></div></section>
+<section id="history" hidden><div class="tablewrap"><table><thead><tr><th>Imported at</th><th>Source</th><th>Records</th><th>New</th><th>Absent from ZIP</th></tr></thead><tbody id="historyRows"></tbody></table></div></section>
+</main>
+<dialog id="editor"><form id="editForm"><div class="dialoghead"><h2 id="editTitle">Review entry</h2><button type="button" id="cancel" aria-label="Close">×</button></div><label>Decision<select id="editDecision"><option>review</option><option>keep</option><option>remove</option><option>done</option></select></label><label>Category<input id="editCategory" maxlength="200"></label><div id="entryFields"><label>NSFW flag<select id="editNsfw"><option>unknown</option><option>yes</option><option>no</option></select></label><label>Availability<select id="editAvailability"><option>unknown</option><option>available</option><option>private</option><option>restricted</option><option>banned</option><option>unavailable</option></select></label><label>Last known post date<input id="editDate" type="date"></label></div><label>Notes<textarea id="editNotes" rows="4" maxlength="4000"></textarea></label><p class="muted">Changes are stored locally only. No Reddit action is performed.</p><button class="primary" type="submit">Save review</button></form></dialog>
+</body></html>
