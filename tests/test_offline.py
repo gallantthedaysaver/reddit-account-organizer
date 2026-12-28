@@ -91,4 +91,26 @@ class OfflineTest(unittest.TestCase):
         r=next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:example")
         self.assertEqual(r["sidebar_flag"],"private")
         self.assertEqual(r["availability"],"unknown")
+    def test_activity_observations(self):
+        core.import_data(self.db,b"subreddit\nExample\nOther\n","csv")
+        page=b"""<html><head><link rel="canonical" href="https://www.reddit.com/r/Example+Other/"></head>
+        <body class="listing-page new-page multi-page"><div id="siteTable" class="sitetable linklisting">
+        <div class="thing link" data-fullname="t3_a" data-subreddit="Example" data-promoted="false" data-timestamp="1735689600000"></div>
+        <div class="thing link" data-fullname="t3_b" data-subreddit="Example" data-promoted="false" data-timestamp="1735603200000"></div>
+        <div class="thing link" data-fullname="t3_c" data-subreddit="Other" data-promoted="true" data-timestamp="1735776000000"></div>
+        <div class="thing link" data-fullname="t3_d" data-subreddit="Unrequested" data-promoted="false" data-timestamp="1735776000000"></div>
+        </div></body></html>"""
+        result=core.import_data(self.db,page,"activity")
+        self.assertEqual((result["records"],result["not_visible"],result["posts"]),(1,1,2))
+        rows={r["key"]:r for r in core.entry_rows(self.db)}
+        self.assertEqual(rows["subreddit:example"]["observation"]["post_at"],"2025-01-01T00:00:00+00:00")
+        self.assertEqual(rows["subreddit:example"]["last_post_date"],"")
+        self.assertIsNone(rows["subreddit:other"]["observation"])
+        self.assertEqual(len(rows),2)
+        self.assertEqual(core.import_data(self.db,page,"html")["records"],1)
+        older=page.replace(b"1735689600000",b"1735516800000")
+        core.import_data(self.db,older,"activity")
+        self.assertEqual(next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:example")["observation"]["post_at"],"2025-01-01T00:00:00+00:00")
+        with self.assertRaises(ValueError): core.import_data(self.db,page.replace(b"new-page",b"hot-page"),"activity")
+        self.assertIn(b"latest_visible_post_utc",core.export_csv(self.db))
 if __name__=="__main__": unittest.main()
