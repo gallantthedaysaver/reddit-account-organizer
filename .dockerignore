@@ -1,0 +1,12 @@
+.git
+.env
+data
+offline-data
+uploads
+upload
+*.zip
+*.csv
+*.htm
+*.sqlite*
+__pycache__
+**/__pycache__

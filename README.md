@@ -1,4 +1,6 @@
-# Reddit Account Organizer v0.1.0
+# Reddit Account Organizer
+
+**New: [v0.3.0 Offline Mode](README.offline.md)** — import your own account data without Reddit API credentials. The original OAuth prototype is documented below.
 
 Self-hosted Docker prototype for reviewing Reddit subscriptions and Custom Feeds.
 

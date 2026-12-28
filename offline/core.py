@@ -1,0 +1,263 @@
+"""Offline data parser and SQLite store. Never contacts Reddit."""
+import csv
+import io
+import re
+import sqlite3
+import zipfile
+from datetime import date, datetime, timezone
+from html.parser import HTMLParser
+from urllib.parse import urlsplit, unquote, quote
+
+MAX_UPLOAD = 50 * 1024 * 1024
+MAX_MEMBER = 32 * 1024 * 1024
+MAX_ROWS = 150000
+NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
+DECISIONS = ("review", "keep", "remove", "done")
+NSFW = ("yes", "no", "unknown")
+AVAILABILITY = ("unknown", "available", "private", "restricted", "banned", "unavailable")
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def identity(raw, kind=None):
+    raw = raw.strip()
+    if kind is None:
+        kind = "user" if raw.lower().startswith(("u_", "u/", "/u/", "user/", "/user/")) else "subreddit"
+        raw = re.sub(r"^(?:/?(?:r|u|user)/|u_)", "", raw, flags=re.I)
+    if kind not in ("user", "subreddit") or raw in (".", "..") or not NAME.fullmatch(raw):
+        raise ValueError("Invalid community or user name")
+    return kind + ":" + raw.casefold(), kind, raw
+
+def entry(raw, kind=None, nsfw="unknown", decision="review", category="", notes="", last_post_date=""):
+    key, kind, name = identity(raw, kind)
+    return dict(key=key, kind=kind, name=name, nsfw=nsfw if nsfw in NSFW else "unknown",
+                decision=decision if decision in DECISIONS else "review", category=category[:200],
+                notes=notes[:4000], last_post_date=valid_date(last_post_date))
+
+def valid_date(value):
+    if not value:
+        return ""
+    return date.fromisoformat(value).isoformat()
+
+def csv_rows(data):
+    if len(data) > MAX_MEMBER:
+        raise ValueError("CSV exceeds size limit")
+    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""))
+    if not reader.fieldnames:
+        raise ValueError("CSV header missing")
+    rows = []
+    for row in reader:
+        if len(rows) >= MAX_ROWS:
+            raise ValueError("Too many CSV rows")
+        if None in row or any(v is None for v in row.values()):
+            raise ValueError("Malformed CSV row")
+        rows.append(row)
+    return reader.fieldnames, rows
+
+def parse_csv(data):
+    fields, rows = csv_rows(data)
+    if "subreddit" in fields:
+        return [entry(r["subreddit"]) for r in rows]
+    if "name" not in fields:
+        raise ValueError("Expected subreddit or name column")
+    return [entry(r["name"], r.get("type") or r.get("kind") or None,
+                  r.get("nsfw_flagged", r.get("nsfw", "unknown")), r.get("decision", "review"),
+                  r.get("category", ""), r.get("notes", ""), r.get("last_post_date", "")) for r in rows if r.get("subscribed", "1").lower() not in ("0", "no", "false")]
+
+class SubscriptionHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.inside = False
+        self.li = None
+        self.entries = []
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        classes = (a.get("class") or "").split()
+        if tag == "div":
+            if self.inside:
+                self.depth += 1
+            elif "subscription-box" in classes:
+                self.inside, self.depth = True, 1
+        if not self.inside:
+            return
+        if tag == "li":
+            self.li = {}
+        if self.li is None:
+            return
+        if tag == "span" and a.get("data-sr_name"):
+            self.li["name"] = a["data-sr_name"]
+        if tag == "span" and "sr-type-icon-nsfw" in classes:
+            self.li["nsfw"] = "yes"
+        if tag == "a" and "title" in classes:
+            u = urlsplit(a.get("href") or "")
+            parts = u.path.strip("/").split("/")
+            if (not u.netloc or u.hostname in ("old.reddit.com", "www.reddit.com", "reddit.com")) and len(parts) == 2 and parts[0] in ("r", "user", "u"):
+                self.li["link"] = (unquote(parts[1]), "subreddit" if parts[0] == "r" else "user")
+    def handle_endtag(self, tag):
+        if not self.inside:
+            return
+        if tag == "li" and self.li is not None:
+            if self.li.get("name") and self.li.get("link"):
+                name, kind = self.li["link"]
+                self.entries.append(entry(name, kind, self.li.get("nsfw", "no")))
+            self.li = None
+        if tag == "div":
+            self.depth -= 1
+            if self.depth == 0:
+                self.inside = False
+
+def parse_html(data):
+    p = SubscriptionHTML()
+    p.feed(data.decode("utf-8-sig", errors="replace"))
+    if not p.entries:
+        raise ValueError("No Old Reddit subscription sidebar found")
+    return p.entries
+
+def permalink(value):
+    u = urlsplit(value)
+    if u.scheme in ("http", "https") and u.hostname in ("reddit.com", "www.reddit.com", "old.reddit.com", "redd.it") and not u.username and not u.password and u.port in (None, 80, 443):
+        return value
+    if value.startswith("/") and not value.startswith("//"):
+        return "https://www.reddit.com" + value
+    return ""
+
+def parse_zip(data):
+    files = ("subscribed_subreddits.csv", "multireddits.csv", "saved_posts.csv", "saved_comments.csv", "hidden_posts.csv")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        members = {}
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            basename = info.filename.rsplit("/", 1)[-1]
+            if basename not in files:
+                continue
+            if basename in members or info.file_size > MAX_MEMBER:
+                raise ValueError("Duplicate or oversized export member")
+            members[basename] = info
+        if "subscribed_subreddits.csv" not in members:
+            raise ValueError("Missing subscribed_subreddits.csv")
+        def read(name):
+            return csv_rows(z.read(members[name]))[1]
+        entries = parse_csv(z.read(members["subscribed_subreddits.csv"]))
+        feeds = None
+        if "multireddits.csv" in members:
+            feeds = []
+            for r in read("multireddits.csv"):
+                feed_id = r["id"].strip()
+                if not feed_id:
+                    raise ValueError("Missing Custom Feed ID")
+                feeds.append((feed_id, r["display_name"][:200], r["privacy"][:50],
+                              [entry(n) for n in r["subreddits"].split("+") if n.strip()]))
+        items = {}
+        for file, kind in (("saved_posts.csv","saved post"),("saved_comments.csv","saved comment"),("hidden_posts.csv","hidden post")):
+            if file in members:
+                items[kind] = [(r["id"], permalink(r["permalink"])) for r in read(file) if r["id"]]
+    return entries, feeds, items
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries(
+ key TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, subscribed INTEGER NOT NULL DEFAULT 1,
+ nsfw TEXT NOT NULL DEFAULT 'unknown', decision TEXT NOT NULL DEFAULT 'review', category TEXT NOT NULL DEFAULT '',
+ notes TEXT NOT NULL DEFAULT '', last_post_date TEXT NOT NULL DEFAULT '', availability TEXT NOT NULL DEFAULT 'unknown',
+ updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS feeds(id TEXT PRIMARY KEY, name TEXT NOT NULL, privacy TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS membership(feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+ entry_key TEXT NOT NULL REFERENCES entries(key), PRIMARY KEY(feed_id,entry_key));
+CREATE TABLE IF NOT EXISTS items(kind TEXT NOT NULL, id TEXT NOT NULL, url TEXT NOT NULL,
+ present INTEGER NOT NULL DEFAULT 1, decision TEXT NOT NULL DEFAULT 'review', category TEXT NOT NULL DEFAULT '',
+ notes TEXT NOT NULL DEFAULT '', PRIMARY KEY(kind,id));
+CREATE TABLE IF NOT EXISTS imports(id INTEGER PRIMARY KEY, time TEXT NOT NULL, source TEXT NOT NULL,
+ records INTEGER NOT NULL, added INTEGER NOT NULL, missing INTEGER NOT NULL);
+"""
+def connect(path):
+    db = sqlite3.connect(path, timeout=20)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript(SCHEMA)
+    return db
+
+def upsert(db, e, subscribed):
+    db.execute("""INSERT INTO entries(key,kind,name,subscribed,nsfw,decision,category,notes,last_post_date,updated)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+        subscribed=MAX(entries.subscribed,excluded.subscribed),
+        nsfw=CASE WHEN excluded.nsfw='unknown' THEN entries.nsfw ELSE excluded.nsfw END,
+        updated=excluded.updated""",
+        (e["key"],e["kind"],e["name"],subscribed,e["nsfw"],e["decision"],e["category"],e["notes"],e["last_post_date"],now()))
+
+def import_data(db, data, source):
+    if len(data)>MAX_UPLOAD:
+        raise ValueError("Upload exceeds 50 MiB")
+    if source=="zip":
+        entries, feeds, items = parse_zip(data)
+    elif source=="html":
+        entries, feeds, items = parse_html(data), None, {}
+    elif source=="csv":
+        entries, feeds, items = parse_csv(data), None, {}
+    else:
+        raise ValueError("Unsupported file format")
+    if not entries:
+        raise ValueError("Empty subscription list; refusing to replace inventory")
+    unique = {e["key"]:e for e in entries}
+    old = {r[0] for r in db.execute("SELECT key FROM entries WHERE subscribed=1")}
+    added, missing = len(unique.keys()-old), len(old-unique.keys()) if source=="zip" else 0
+    with db:
+        if source=="zip":
+            db.execute("UPDATE entries SET subscribed=0")
+        for e in unique.values():
+            upsert(db,e,1)
+        if feeds is not None:
+            db.execute("DELETE FROM feeds")
+            for fid, name, privacy, members in feeds:
+                db.execute("INSERT INTO feeds VALUES(?,?,?)",(fid,name,privacy))
+                for e in members:
+                    upsert(db,e,0)
+                    db.execute("INSERT OR IGNORE INTO membership VALUES(?,?)",(fid,e["key"]))
+        for kind, values in items.items():
+            db.execute("UPDATE items SET present=0 WHERE kind=?",(kind,))
+            db.executemany("""INSERT INTO items(kind,id,url) VALUES(?,?,?) ON CONFLICT(kind,id)
+                DO UPDATE SET present=1,url=excluded.url""", [(kind,id,url) for id,url in values])
+        db.execute("INSERT INTO imports(time,source,records,added,missing) VALUES(?,?,?,?,?)",
+                   (now(),source,len(unique),added,missing))
+    return dict(records=len(unique),added=added,missing=missing)
+
+def update_entry(db, key, data):
+    decision, nsfw, availability = (data.get("decision"),data.get("nsfw"),data.get("availability"))
+    if decision not in DECISIONS or nsfw not in NSFW or availability not in AVAILABILITY:
+        raise ValueError("Invalid review status")
+    with db:
+        cur=db.execute("""UPDATE entries SET decision=?,nsfw=?,availability=?,category=?,notes=?,last_post_date=?,updated=? WHERE key=?""",
+          (decision,nsfw,availability,str(data.get("category",""))[:200],str(data.get("notes",""))[:4000],
+           valid_date(data.get("last_post_date","")),now(),key))
+        if not cur.rowcount: raise ValueError("Entry not found")
+
+def update_item(db, kind, id, data):
+    if data.get("decision") not in DECISIONS: raise ValueError("Invalid decision")
+    with db:
+        cur=db.execute("UPDATE items SET decision=?,category=?,notes=? WHERE kind=? AND id=?",
+            (data["decision"],str(data.get("category",""))[:200],str(data.get("notes",""))[:4000],kind,id))
+        if not cur.rowcount: raise ValueError("Item not found")
+
+def entry_rows(db):
+    rows=[dict(r) for r in db.execute("SELECT * FROM entries ORDER BY name COLLATE NOCASE")]
+    feeds={}
+    for r in db.execute("SELECT entry_key,feeds.name FROM membership JOIN feeds ON feeds.id=membership.feed_id ORDER BY feeds.name"):
+        feeds.setdefault(r[0],[]).append(r[1])
+    for r in rows:
+        r["feeds"]=feeds.get(r["key"],[])
+        r["url"]="https://www.reddit.com/"+("user/" if r["kind"]=="user" else "r/")+quote(r["name"])+"/"
+    return rows
+
+def export_csv(db):
+    out=io.StringIO()
+    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds"]
+    w=csv.DictWriter(out,fieldnames=fields)
+    w.writeheader()
+    def safe(v):
+        return "'"+v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@")) else v
+    for r in entry_rows(db):
+        row=dict(name=r["name"],type=r["kind"],url=r["url"],subscribed=r["subscribed"],nsfw_flagged=r["nsfw"],
+                 decision=r["decision"],category=r["category"],notes=r["notes"],last_post_date=r["last_post_date"],
+                 availability=r["availability"],custom_feeds="; ".join(r["feeds"]))
+        w.writerow({k:safe(v) for k,v in row.items()})
+    return out.getvalue().encode("utf-8-sig")
