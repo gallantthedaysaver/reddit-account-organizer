@@ -1,4 +1,4 @@
-# Reddit Account Organizer v0.4.0 — Offline mode
+# Reddit Account Organizer v0.5.0 — Offline mode
 
 Organize a Reddit account from user-supplied files, without API access, OAuth, scraping,
 background browser requests, or account changes. Existing API prototype remains separate
@@ -6,7 +6,7 @@ and unchanged. No account data is bundled.
 
 ## Run on Windows with Docker Desktop
 
-From the repository root, after checking out the offline-v0.4 branch:
+From the repository root, after checking out the offline-v0.5 branch:
 
 ```powershell
 docker compose -f compose.offline.yml up -d --build
@@ -86,3 +86,25 @@ subscription snapshot; HTML is additive, so use the ZIP last.
 
 The exported inventory CSV includes suggestions, interaction counts, last own activity, and
 sidebar flags as additional columns. It is not a full backup of evidence or reviews.
+
+
+## v0.5.0 activity checks
+
+The Activity checks view creates ordinary Old Reddit New-listing links for groups of subscribed
+communities. Choose a batch size (default three), click a link, and manually save the page as
+HTML Only. Select one or more saved HTML files via **Import saved New pages**. You can also
+use the main Import data button for a single saved New listing.
+
+- The parser accepts Old Reddit listing pages marked New with a canonical community URL.
+  It ignores promoted and sticky posts and unrelated communities, and uses the maximum
+  visible creation timestamp for each requested community that actually appears.
+- The latest visible timestamp, import time, listing type, and number of visible posts
+  are stored independently from a manually verified last-community-post date. The timestamp
+  is a lower bound on known activity, not proof of the newest post across all of Reddit.
+- Missing communities stay unknown; empty/private/inaccessible feeds are not automatically
+  marked inactive. Importing an older saved page cannot replace a newer observation.
+- No posts, titles, author names, cookies, or raw HTML are stored. No automated network calls
+  are made and no subscriptions are changed. User profiles are not in activity batches.
+- CSV exports contain UTC observation timestamps. The UI displays dates in the browser's time zone.
+- The existing SQLite database upgrades in place. No ZIP or subscription HTML reimport is required
+  if you already populated v0.4 evidence.
