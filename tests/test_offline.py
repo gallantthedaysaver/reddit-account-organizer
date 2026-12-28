@@ -55,4 +55,40 @@ class OfflineTest(unittest.TestCase):
         core.update_item(self.db,"saved post","1",dict(decision="keep",category="test"))
         core.import_data(self.db,archive(),"zip")
         self.assertEqual(self.db.execute("SELECT decision FROM items").fetchone()[0],"keep")
+    def test_engagement_not_last_post(self):
+        b=io.BytesIO()
+        with zipfile.ZipFile(b,"w") as z:
+            z.writestr("subscribed_subreddits.csv","subreddit\nExample\nu_TestUser\n")
+            z.writestr("post_votes.csv","id,permalink,direction\n1,https://www.reddit.com/r/Example/comments/1/,up\n2,https://www.reddit.com/r/Example/comments/2/,none\n3,https://www.reddit.com/r/u_TestUser/comments/3/,down\n")
+            z.writestr("post_headers.csv","id,permalink,date,subreddit\n4,https://www.reddit.com/r/Example/comments/4/,2025-03-04 12:00:00 UTC,Example\n")
+            z.writestr("hidden_posts.csv","id,permalink\n5,https://www.reddit.com/r/Example/comments/5/\n")
+        core.import_data(self.db,b.getvalue(),"zip")
+        rows={r["key"]:r for r in core.entry_rows(self.db)}
+        r=rows["subreddit:example"]
+        self.assertEqual(r["recorded_interactions"],2)
+        self.assertEqual(r["last_interaction"],"2025-03-04")
+        self.assertEqual(r["last_post_date"],"")
+        self.assertEqual(r["engagement"]["hidden posts"],1)
+        self.assertEqual(rows["user:testuser"]["recorded_interactions"],1)
+        core.import_data(self.db,b.getvalue(),"zip")
+        self.assertEqual(next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:example")["recorded_interactions"],2)
+
+    def test_bulk_suggestions_non_overwrite_and_atomic(self):
+        core.import_data(self.db,b"subreddit\nHomelab\nDocker\n","csv")
+        core.update_entry(self.db,"subreddit:homelab",dict(decision="keep",nsfw="unknown",availability="unknown",category="My category"))
+        self.assertEqual(core.bulk_update(self.db,{"keys":["subreddit:homelab","subreddit:docker"],"suggestions":True}),1)
+        self.assertEqual(self.db.execute("SELECT category FROM entries WHERE name='Homelab'").fetchone()[0],"My category")
+        self.assertEqual(self.db.execute("SELECT category FROM entries WHERE name='Docker'").fetchone()[0],"Technology & homelab")
+        with self.assertRaises(ValueError):
+            core.bulk_update(self.db,{"keys":["subreddit:docker","missing"],"decision":"remove"})
+        self.assertEqual(self.db.execute("SELECT decision FROM entries WHERE name='Docker'").fetchone()[0],"review")
+        self.assertEqual(core.bulk_update(self.db,{"keys":["subreddit:docker"],"decision":"remove"}),1)
+
+    def test_sidebar_flag_separate_from_manual(self):
+        html=b'<div class="subscription-box"><li><span data-sr_name="Example"></span><a class="title" href="/r/Example/">Example</a><span class="sr-type-icon-private"></span></li></div>'
+        core.import_data(self.db,html,"html")
+        core.import_data(self.db,archive(),"zip")
+        r=next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:example")
+        self.assertEqual(r["sidebar_flag"],"private")
+        self.assertEqual(r["availability"],"unknown")
 if __name__=="__main__": unittest.main()
