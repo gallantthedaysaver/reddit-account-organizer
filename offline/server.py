@@ -44,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_bytes((ROOT/"index.html").read_bytes(),"text/html; charset=utf-8")
             if u.path in ("/ui.js","/style.css"):
                 return self.send_bytes((ROOT/u.path[1:]).read_bytes(),"text/javascript; charset=utf-8" if u.path.endswith(".js") else "text/css; charset=utf-8")
-            if u.path=="/health": return self.json({"ok":True,"version":"0.4.0"})
+            if u.path=="/health": return self.json({"ok":True,"version":"0.5.0"})
             with closing(core.connect(self.server.db_path)) as db:
                 if u.path=="/api/state":
                     feeds=[dict(r) for r in db.execute("""SELECT feeds.*,COUNT(membership.entry_key) AS count FROM feeds LEFT JOIN membership ON feeds.id=membership.feed_id GROUP BY feeds.id ORDER BY name""")]

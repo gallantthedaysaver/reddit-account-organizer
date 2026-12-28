@@ -122,6 +122,100 @@ def parse_html(data):
         raise ValueError("No Old Reddit subscription sidebar found")
     return p.entries
 
+class ActivityHTML(HTMLParser):
+    """Extract only the timestamp and community ID from saved Old Reddit New listings."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.new_page=False
+        self.listing_depth=0
+        self.posts={}
+        self.post_ids=set()
+        self.expected=set()
+        self.multi=False
+    def handle_starttag(self,tag,attrs):
+        a=dict(attrs)
+        classes=set((a.get("class") or "").split())
+        if tag=="body":
+            self.new_page="new-page" in classes and "listing-page" in classes
+            self.multi="multi-page" in classes
+        if tag=="link" and a.get("rel")=="canonical":
+            u=urlsplit(a.get("href") or "")
+            bits=u.path.strip("/").split("/")
+            if u.hostname in ("www.reddit.com","old.reddit.com","reddit.com") and len(bits)>=2 and bits[0]=="r":
+                for name in bits[1].split("+"):
+                    try:
+                        self.expected.add(identity(unquote(name),"subreddit")[0])
+                    except ValueError:
+                        pass
+                self.multi=self.multi or len(self.expected)>1
+        if tag=="div":
+            if self.listing_depth:
+                self.listing_depth+=1
+            elif a.get("id")=="siteTable" and "linklisting" in classes:
+                self.listing_depth=1
+        if tag!="div" or not self.listing_depth or not {"thing","link"}<=classes:
+            return
+        if a.get("data-promoted")!="false" or "promoted" in classes or "stickied" in classes:
+            return
+        postid=a.get("data-fullname","")
+        stamp=a.get("data-timestamp","")
+        if not re.fullmatch(r"t3_[a-z0-9]+",postid) or not re.fullmatch(r"[0-9]{13}",stamp):
+            return
+        if postid in self.post_ids:
+            return
+        try:
+            key=identity(a.get("data-subreddit",""),"subreddit")[0]
+            dt=datetime.fromtimestamp(int(stamp)/1000,timezone.utc)
+            if dt.year<2005 or dt.timestamp()>datetime.now(timezone.utc).timestamp()+86400:
+                return
+        except (ValueError,OverflowError,OSError):
+            return
+        self.post_ids.add(postid)
+        t=dt.isoformat(timespec="seconds")
+        old=self.posts.get(key,("",0))
+        self.posts[key]=(max(old[0],t),old[1]+1)
+    def handle_endtag(self,tag):
+        if tag=="div" and self.listing_depth:
+            self.listing_depth-=1
+
+def parse_activity(data):
+    if len(data)>MAX_UPLOAD:
+        raise ValueError("HTML exceeds upload limit")
+    p=ActivityHTML()
+    p.feed(data.decode("utf-8-sig",errors="replace"))
+    if not p.new_page:
+        return None
+    if not p.expected:
+        raise ValueError("Saved New listing has no supported community URL")
+    # Some listings may contain suggested or unrelated posts. Only trust requested communities.
+    return p.expected,{k:v for k,v in p.posts.items() if k in p.expected},p.multi
+
+def import_activity(db,data):
+    parsed=parse_activity(data)
+    if parsed is None:
+        raise ValueError("Expected an Old Reddit New listing")
+    expected,posts,multi=parsed
+    known={r[0] for r in db.execute("SELECT key FROM entries WHERE kind='subreddit'")}
+    matched=expected & known
+    visible=matched & posts.keys()
+    if not matched:
+        raise ValueError("No requested communities exist in the inventory")
+    imported=now()
+    with db:
+        for k in visible:
+            stamp,count=posts[k]
+            db.execute("""INSERT INTO activity_observations(entry_key,post_at,imported_at,source,visible_count)
+                VALUES(?,?,?,?,?) ON CONFLICT(entry_key) DO UPDATE SET
+                post_at=excluded.post_at, imported_at=excluded.imported_at, source=excluded.source,
+                visible_count=excluded.visible_count
+                WHERE excluded.post_at>=activity_observations.post_at""",
+                (k,stamp,imported,"combined New listing" if multi else "single New listing",count))
+        db.execute("INSERT INTO imports(time,source,records,added,missing) VALUES(?,?,?,?,?)",
+                   (imported,"activity",len(visible),0,0))
+    return dict(records=len(visible),added=0,missing=0,activity=True,
+                requested=len(matched),not_visible=len(matched-visible),
+                posts=sum(posts[k][1] for k in visible))
+
 def permalink(value):
     u = urlsplit(value)
     if u.scheme in ("http", "https") and u.hostname in ("reddit.com", "www.reddit.com", "old.reddit.com", "redd.it") and not u.username and not u.password and u.port in (None, 80, 443):
@@ -226,6 +320,8 @@ CREATE TABLE IF NOT EXISTS engagement(source TEXT NOT NULL, entry_key TEXT NOT N
  last_date TEXT NOT NULL, PRIMARY KEY(source,entry_key));
 CREATE TABLE IF NOT EXISTS engagement_sources(source TEXT PRIMARY KEY, imported_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sidebar_evidence(entry_key TEXT PRIMARY KEY, flag TEXT NOT NULL, imported_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS activity_observations(entry_key TEXT PRIMARY KEY REFERENCES entries(key),
+ post_at TEXT NOT NULL, imported_at TEXT NOT NULL, source TEXT NOT NULL, visible_count INTEGER NOT NULL);
 """
 def connect(path):
     db = sqlite3.connect(path, timeout=20)
@@ -245,6 +341,10 @@ def upsert(db, e, subscribed):
 def import_data(db, data, source):
     if len(data)>MAX_UPLOAD:
         raise ValueError("Upload exceeds 50 MiB")
+    if source=="activity":
+        return import_activity(db,data)
+    if source=="html" and parse_activity(data) is not None:
+        return import_activity(db,data)
     if source=="zip":
         entries, feeds, items, engagement = parse_zip(data)
     elif source=="html":
@@ -386,7 +486,9 @@ def entry_rows(db):
         evidence[a["entry_key"]][a["source"]]=a["count"]
         if a["last_date"]>last.get(a["entry_key"],""):
             last[a["entry_key"]]=a["last_date"]
+    observations={r["entry_key"]:dict(r) for r in db.execute("SELECT * FROM activity_observations")}
     for r in rows:
+        r["observation"]=observations.get(r["key"])
         r["feeds"]=feeds.get(r["key"],[])
         r["sidebar_flag"]=flags.get(r["key"],{}).get("flag","")
         r["sidebar_imported_at"]=flags.get(r["key"],{}).get("imported_at","")
@@ -400,7 +502,7 @@ def entry_rows(db):
 
 def export_csv(db):
     out=io.StringIO()
-    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds","suggested_category","recorded_interactions","last_interaction","sidebar_flag"]
+    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds","suggested_category","recorded_interactions","last_interaction","sidebar_flag","latest_visible_post_utc","activity_source","activity_imported_at"]
     w=csv.DictWriter(out,fieldnames=fields)
     w.writeheader()
     def safe(v):
@@ -408,6 +510,9 @@ def export_csv(db):
     for r in entry_rows(db):
         row=dict(name=r["name"],type=r["kind"],url=r["url"],subscribed=r["subscribed"],nsfw_flagged=r["nsfw"],
                  decision=r["decision"],category=r["category"],notes=r["notes"],last_post_date=r["last_post_date"],
-                 availability=r["availability"],custom_feeds="; ".join(r["feeds"]),suggested_category=r["suggested_category"],recorded_interactions=r["recorded_interactions"],last_interaction=r["last_interaction"],sidebar_flag=r["sidebar_flag"])
+                 availability=r["availability"],custom_feeds="; ".join(r["feeds"]),suggested_category=r["suggested_category"],recorded_interactions=r["recorded_interactions"],last_interaction=r["last_interaction"],sidebar_flag=r["sidebar_flag"],
+                 latest_visible_post_utc=(r["observation"] or {}).get("post_at",""),
+                 activity_source=(r["observation"] or {}).get("source",""),
+                 activity_imported_at=(r["observation"] or {}).get("imported_at",""))
         w.writerow({k:safe(v) for k,v in row.items()})
     return out.getvalue().encode("utf-8-sig")
