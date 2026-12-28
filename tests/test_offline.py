@@ -1,4 +1,8 @@
 import io
+import tempfile
+from pathlib import Path
+from contextlib import closing
+from offline.inbox import Inbox
 import unittest
 import zipfile
 from offline import core
@@ -107,10 +111,41 @@ class OfflineTest(unittest.TestCase):
         self.assertEqual(rows["subreddit:example"]["last_post_date"],"")
         self.assertIsNone(rows["subreddit:other"]["observation"])
         self.assertEqual(len(rows),2)
-        self.assertEqual(core.import_data(self.db,page,"html")["records"],1)
+        self.assertTrue(core.import_data(self.db,page,"html")["duplicate"])
+        self.assertEqual(next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:other")["activity_attempt"]["misses"],1)
+        self.assertEqual(next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:example")["activity_attempt"]["attempts"],1)
         older=page.replace(b"1735689600000",b"1735516800000")
         core.import_data(self.db,older,"activity")
         self.assertEqual(next(r for r in core.entry_rows(self.db) if r["key"]=="subreddit:example")["observation"]["post_at"],"2025-01-01T00:00:00+00:00")
         with self.assertRaises(ValueError): core.import_data(self.db,page.replace(b"new-page",b"hot-page"),"activity")
         self.assertIn(b"latest_visible_post_utc",core.export_csv(self.db))
+    def test_inbox_stability_and_dedup(self):
+        page=b"""<html><link rel="canonical" href="https://www.reddit.com/r/Example+Other/">
+        <body class="listing-page new-page multi-page"><div id="siteTable" class="linklisting">
+        <div class="thing link" data-fullname="t3_a" data-subreddit="Example" data-promoted="false" data-timestamp="1735689600000"></div>
+        </div></body></html>"""
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)/"inbox";root.mkdir()
+            dbpath=Path(temp)/"test.db"
+            with closing(core.connect(dbpath)) as db:
+                core.import_data(db,b"subreddit\nExample\nOther\n","csv")
+            watcher=Inbox(root,dbpath)
+            (root/"example.htm").write_bytes(page)
+            watcher.scan()
+            with closing(core.connect(dbpath)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM activity_pages").fetchone()[0],0)
+            watcher.scan()
+            with closing(core.connect(dbpath)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM activity_pages").fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT misses FROM activity_attempts WHERE entry_key='subreddit:other'").fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT outcome FROM inbox_results").fetchone()[0],"imported")
+            (root/"same-renamed.html").write_bytes(page)
+            (root/"invalid.html").write_bytes(b"<html>not a listing</html>")
+            watcher.scan()
+            watcher.scan()
+            with closing(core.connect(dbpath)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM activity_pages").fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM inbox_results").fetchone()[0],2)
+                self.assertEqual(db.execute("SELECT attempts FROM activity_attempts WHERE entry_key='subreddit:other'").fetchone()[0],1)
+            self.assertTrue((root/"example.htm").exists())
 if __name__=="__main__": unittest.main()
