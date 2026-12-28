@@ -5,6 +5,7 @@ import re
 import sqlite3
 import zipfile
 from datetime import date, datetime, timezone
+from collections import Counter, defaultdict
 from html.parser import HTMLParser
 from urllib.parse import urlsplit, unquote, quote
 
@@ -89,6 +90,10 @@ class SubscriptionHTML(HTMLParser):
             self.li["name"] = a["data-sr_name"]
         if tag == "span" and "sr-type-icon-nsfw" in classes:
             self.li["nsfw"] = "yes"
+        if tag == "span" and "sr-type-icon-private" in classes:
+            self.li["sidebar_flag"] = "private"
+        if tag == "span" and "sr-type-icon-restricted" in classes and not self.li.get("sidebar_flag"):
+            self.li["sidebar_flag"] = "restricted"
         if tag == "a" and "title" in classes:
             u = urlsplit(a.get("href") or "")
             parts = u.path.strip("/").split("/")
@@ -100,7 +105,10 @@ class SubscriptionHTML(HTMLParser):
         if tag == "li" and self.li is not None:
             if self.li.get("name") and self.li.get("link"):
                 name, kind = self.li["link"]
-                self.entries.append(entry(name, kind, self.li.get("nsfw", "no")))
+                e = entry(name, kind, self.li.get("nsfw", "no"))
+                if kind == "subreddit":
+                    e["sidebar_flag"] = self.li.get("sidebar_flag", "")
+                self.entries.append(e)
             self.li = None
         if tag == "div":
             self.depth -= 1
@@ -122,8 +130,51 @@ def permalink(value):
         return "https://www.reddit.com" + value
     return ""
 
+ENGAGEMENT_FILES = {"post_votes.csv":"post votes", "comment_votes.csv":"comment votes",
+                     "post_headers.csv":"your posts", "comment_headers.csv":"your comments",
+                     "saved_posts.csv":"saved posts", "saved_comments.csv":"saved comments",
+                     "hidden_posts.csv":"hidden posts"}
+
+def community_key(row):
+    # Links encode community name; never resolve the URL or fetch title/content.
+    url = permalink(row.get("permalink", ""))
+    parts = urlsplit(url).path.strip("/").split("/")
+    try:
+        if len(parts) >= 2 and parts[0] in ("r","user","u"):
+            name=unquote(parts[1])
+            if parts[0]=="r" and name.lower().startswith("u_"):
+                return identity(name)[0]
+            return identity(name, "subreddit" if parts[0]=="r" else "user")[0]
+        if row.get("subreddit"):
+            return identity(row["subreddit"])[0]
+    except ValueError:
+        pass
+    return None
+
+def engagement_counts(rows, source):
+    counts = Counter()
+    dates = {}
+    seen = set()
+    for r in rows:
+        key = community_key(r)
+        ident = r.get("id","")
+        if not key or not ident or (key,ident) in seen:
+            continue
+        if source.endswith("votes") and r.get("direction") not in ("up","down"):
+            continue
+        seen.add((key,ident))
+        counts[key] += 1
+        if source in ("your posts","your comments"):
+            try:
+                day = valid_date(r.get("date","")[:10])
+                if day and day > dates.get(key,""):
+                    dates[key] = day
+            except ValueError:
+                pass
+    return [(key,count,dates.get(key,"")) for key,count in counts.items()]
+
 def parse_zip(data):
-    files = ("subscribed_subreddits.csv", "multireddits.csv", "saved_posts.csv", "saved_comments.csv", "hidden_posts.csv")
+    files = {"subscribed_subreddits.csv", "multireddits.csv", *ENGAGEMENT_FILES}
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         members = {}
         for info in z.infolist():
@@ -153,7 +204,9 @@ def parse_zip(data):
         for file, kind in (("saved_posts.csv","saved post"),("saved_comments.csv","saved comment"),("hidden_posts.csv","hidden post")):
             if file in members:
                 items[kind] = [(r["id"], permalink(r["permalink"])) for r in read(file) if r["id"]]
-    return entries, feeds, items
+        engagement = {source:engagement_counts(read(file),source)
+                      for file,source in ENGAGEMENT_FILES.items() if file in members}
+    return entries, feeds, items, engagement
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries(
@@ -169,6 +222,10 @@ CREATE TABLE IF NOT EXISTS items(kind TEXT NOT NULL, id TEXT NOT NULL, url TEXT 
  notes TEXT NOT NULL DEFAULT '', PRIMARY KEY(kind,id));
 CREATE TABLE IF NOT EXISTS imports(id INTEGER PRIMARY KEY, time TEXT NOT NULL, source TEXT NOT NULL,
  records INTEGER NOT NULL, added INTEGER NOT NULL, missing INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS engagement(source TEXT NOT NULL, entry_key TEXT NOT NULL, count INTEGER NOT NULL,
+ last_date TEXT NOT NULL, PRIMARY KEY(source,entry_key));
+CREATE TABLE IF NOT EXISTS engagement_sources(source TEXT PRIMARY KEY, imported_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sidebar_evidence(entry_key TEXT PRIMARY KEY, flag TEXT NOT NULL, imported_at TEXT NOT NULL);
 """
 def connect(path):
     db = sqlite3.connect(path, timeout=20)
@@ -189,11 +246,11 @@ def import_data(db, data, source):
     if len(data)>MAX_UPLOAD:
         raise ValueError("Upload exceeds 50 MiB")
     if source=="zip":
-        entries, feeds, items = parse_zip(data)
+        entries, feeds, items, engagement = parse_zip(data)
     elif source=="html":
-        entries, feeds, items = parse_html(data), None, {}
+        entries, feeds, items, engagement = parse_html(data), None, {}, {}
     elif source=="csv":
-        entries, feeds, items = parse_csv(data), None, {}
+        entries, feeds, items, engagement = parse_csv(data), None, {}, {}
     else:
         raise ValueError("Unsupported file format")
     if not entries:
@@ -206,6 +263,9 @@ def import_data(db, data, source):
             db.execute("UPDATE entries SET subscribed=0")
         for e in unique.values():
             upsert(db,e,1)
+            if "sidebar_flag" in e:
+                db.execute("INSERT INTO sidebar_evidence VALUES(?,?,?) ON CONFLICT(entry_key) DO UPDATE SET flag=excluded.flag,imported_at=excluded.imported_at",
+                           (e["key"],e["sidebar_flag"],now()))
         if feeds is not None:
             db.execute("DELETE FROM feeds")
             for fid, name, privacy, members in feeds:
@@ -217,6 +277,11 @@ def import_data(db, data, source):
             db.execute("UPDATE items SET present=0 WHERE kind=?",(kind,))
             db.executemany("""INSERT INTO items(kind,id,url) VALUES(?,?,?) ON CONFLICT(kind,id)
                 DO UPDATE SET present=1,url=excluded.url""", [(kind,id,url) for id,url in values])
+        for group, records in engagement.items():
+            db.execute("DELETE FROM engagement WHERE source=?", (group,))
+            db.executemany("INSERT INTO engagement VALUES(?,?,?,?)",
+                           [(group,k,n,d) for k,n,d in records])
+            db.execute("INSERT INTO engagement_sources VALUES(?,?) ON CONFLICT(source) DO UPDATE SET imported_at=excluded.imported_at",(group,now()))
         db.execute("INSERT INTO imports(time,source,records,added,missing) VALUES(?,?,?,?,?)",
                    (now(),source,len(unique),added,missing))
     return dict(records=len(unique),added=added,missing=missing)
@@ -238,19 +303,104 @@ def update_item(db, kind, id, data):
             (data["decision"],str(data.get("category",""))[:200],str(data.get("notes",""))[:4000],kind,id))
         if not cur.rowcount: raise ValueError("Item not found")
 
+# Heuristic suggestions only: no category is assigned until the user approves.
+CATEGORY_TERMS = {
+    "Tabletop RPGs": ("dnd","dungeonsanddragons","pathfinder","foundryvtt","tabletop","ttrpg","osr","warhammer","battlemaps","dungeonmaster","rpgdesign"),
+    "Video games": ("gaming","videogame","steamdeck","retrogaming","emulation","nintendo","playstation","xbox","pokemon","baldursgate","diablo","minecraft","indiegames"),
+    "Technology & homelab": ("homelab","selfhosted","docker","linux","windows","sysadmin","powershell","raspberrypi","jellyfin","networking","cybersecurity","android","techsupport","programming","hardware"),
+    "AI & development": ("chatgpt","openai","comfyui","stablediffusion","localllama","machinelearning","python","webdev","coding","artificialintelligence"),
+    "TV, film & anime": ("television","movies","cinema","anime","manga","crunchyroll","tvshows","scifi","starwars","startrek","30rock"),
+    "Shopping & deals": ("deals","freebies","coupons","bargains","buildapcsales","frugal","sales"),
+    "Collecting & hobbies": ("lego","transformers","actionfigures","collecting","miniatures","modelmakers","3dprinting","boardgames","gunpla"),
+    "Food & cooking": ("cooking","recipes","food","baking","mealprep","grilling"),
+    "Local & regional": ("maryland","baltimore","howardcounty","columbiamd"),
+    "News & politics": ("politics","worldnews","news","economics","government"),
+    "Health & fitness": ("fitness","diabetes","health","exercise"),
+    "Finance & careers": ("personalfinance","investing","stocks","careerguidance","jobs","resumes"),
+    "Animals & nature": ("animals","wildlife","cats","dogs","birds","nature"),
+}
+FEED_HINTS = {"tv":"TV, film & anime","television":"TV, film & anime","gaming":"Video games","games":"Video games",
+              "tech":"Technology & homelab","tabletop":"Tabletop RPGs","rpg":"Tabletop RPGs","deals":"Shopping & deals",
+              "anime":"TV, film & anime","nsfw":"Adult / NSFW"}
+
+def suggest_category(r):
+    if r["nsfw"]=="yes":
+        return "Adult / NSFW", "Imported NSFW flag"
+    if r["kind"]=="user":
+        return "Followed accounts", "Account type"
+    normalized = re.sub(r"[^a-z0-9]","",r["name"].lower())
+    candidates = [(len(term),category,term) for category,terms in CATEGORY_TERMS.items() for term in terms
+                  if normalized==term or (len(term)>=5 and (normalized.startswith(term) or normalized.endswith(term)))]
+    if candidates:
+        _,category,term=max(candidates)
+        return category, "Name matches "+term
+    known = {FEED_HINTS[f.casefold().strip()] for f in r["feeds"] if f.casefold().strip() in FEED_HINTS}
+    if len(known)==1:
+        return next(iter(known)), "Custom Feed name"
+    return "", ""
+
+def bulk_update(db, data):
+    keys=data.get("keys")
+    if not isinstance(keys,list) or not keys or len(keys)>10000 or any(not isinstance(k,str) or len(k)>120 for k in keys):
+        raise ValueError("Select valid entries")
+    keys=list(dict.fromkeys(keys))
+    decision=data.get("decision")
+    category=data.get("category")
+    suggestions=data.get("suggestions",False)
+    if decision is not None and decision not in DECISIONS:
+        raise ValueError("Invalid decision")
+    if category is not None and (not isinstance(category,str) or len(category)>200):
+        raise ValueError("Invalid category")
+    if suggestions is not True and suggestions is not False:
+        raise ValueError("Invalid suggestion flag")
+    if suggestions and category is not None:
+        raise ValueError("Choose a category or suggestions")
+    if decision is None and category is None and not suggestions:
+        raise ValueError("No update selected")
+    updated=0
+    with db:
+        rows={r["key"]:r for r in entry_rows(db)}
+        if any(k not in rows for k in keys):
+            raise ValueError("Entry not found")
+        for k in keys:
+            r=rows[k]
+            new_category=category
+            if suggestions and not r["category"]:
+                new_category=r["suggested_category"] or None
+            if decision is None and new_category is None:
+                continue
+            db.execute("UPDATE entries SET decision=?,category=?,updated=? WHERE key=?",
+                (decision if decision is not None else r["decision"],new_category if new_category is not None else r["category"],now(),k))
+            updated+=1
+    return updated
+
 def entry_rows(db):
     rows=[dict(r) for r in db.execute("SELECT * FROM entries ORDER BY name COLLATE NOCASE")]
     feeds={}
     for r in db.execute("SELECT entry_key,feeds.name FROM membership JOIN feeds ON feeds.id=membership.feed_id ORDER BY feeds.name"):
         feeds.setdefault(r[0],[]).append(r[1])
+    flags={r["entry_key"]:dict(r) for r in db.execute("SELECT * FROM sidebar_evidence")}
+    evidence=defaultdict(dict)
+    last={}
+    for a in db.execute("SELECT * FROM engagement"):
+        evidence[a["entry_key"]][a["source"]]=a["count"]
+        if a["last_date"]>last.get(a["entry_key"],""):
+            last[a["entry_key"]]=a["last_date"]
     for r in rows:
         r["feeds"]=feeds.get(r["key"],[])
+        r["sidebar_flag"]=flags.get(r["key"],{}).get("flag","")
+        r["sidebar_imported_at"]=flags.get(r["key"],{}).get("imported_at","")
+        r["engagement"]=evidence.get(r["key"],{})
+        r["last_interaction"]=last.get(r["key"],"")
+        # Hidden items are negative/ambiguous evidence, not positive engagement.
+        r["recorded_interactions"]=sum(v for k,v in r["engagement"].items() if k!="hidden posts")
+        r["suggested_category"],r["category_reason"]=suggest_category(r)
         r["url"]="https://www.reddit.com/"+("user/" if r["kind"]=="user" else "r/")+quote(r["name"])+"/"
     return rows
 
 def export_csv(db):
     out=io.StringIO()
-    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds"]
+    fields=["name","type","url","subscribed","nsfw_flagged","decision","category","notes","last_post_date","availability","custom_feeds","suggested_category","recorded_interactions","last_interaction","sidebar_flag"]
     w=csv.DictWriter(out,fieldnames=fields)
     w.writeheader()
     def safe(v):
@@ -258,6 +408,6 @@ def export_csv(db):
     for r in entry_rows(db):
         row=dict(name=r["name"],type=r["kind"],url=r["url"],subscribed=r["subscribed"],nsfw_flagged=r["nsfw"],
                  decision=r["decision"],category=r["category"],notes=r["notes"],last_post_date=r["last_post_date"],
-                 availability=r["availability"],custom_feeds="; ".join(r["feeds"]))
+                 availability=r["availability"],custom_feeds="; ".join(r["feeds"]),suggested_category=r["suggested_category"],recorded_interactions=r["recorded_interactions"],last_interaction=r["last_interaction"],sidebar_flag=r["sidebar_flag"])
         w.writerow({k:safe(v) for k,v in row.items()})
     return out.getvalue().encode("utf-8-sig")
