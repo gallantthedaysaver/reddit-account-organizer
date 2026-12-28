@@ -16,3 +16,4 @@ uploads/
 *.csv
 *.htm
 *.sqlite*
+activity-inbox/

@@ -1,4 +1,4 @@
-# Reddit Account Organizer v0.5.0 — Offline mode
+# Reddit Account Organizer v0.6.0 — Offline mode
 
 Organize a Reddit account from user-supplied files, without API access, OAuth, scraping,
 background browser requests, or account changes. Existing API prototype remains separate
@@ -6,7 +6,7 @@ and unchanged. No account data is bundled.
 
 ## Run on Windows with Docker Desktop
 
-From the repository root, after checking out the offline-v0.5 branch:
+From the repository root, after checking out the offline-v0.6 branch:
 
 ```powershell
 docker compose -f compose.offline.yml up -d --build
@@ -108,3 +108,28 @@ use the main Import data button for a single saved New listing.
 - CSV exports contain UTC observation timestamps. The UI displays dates in the browser's time zone.
 - The existing SQLite database upgrades in place. No ZIP or subscription HTML reimport is required
   if you already populated v0.4 evidence.
+
+
+## v0.6.0 local inbox and follow-up queue
+
+Create an activity-inbox folder next to compose.offline.yml (Docker Compose can also create it
+when starting). Save Old Reddit New pages directly into that folder as HTML Only using your
+browser. The service reads the folder every four seconds; it requires a stable file size and
+modification time across two scans before importing. The dashboard refreshes the activity view
+when processed files appear. Existing manual upload continues to work.
+
+- The inbox is mounted read-only. The app never moves or deletes files, reads other directories,
+  or makes Reddit network requests. Remove or archive the saved files yourself when finished.
+- The app hashes file bytes to prevent repeat imports and duplicate attempt counts, even when
+  the same file is renamed. File names and outcomes appear in recent inbox activity; raw HTML
+  remains in your folder, not the database. Keep the folder private and outside published files.
+- The watcher skips unsupported HTML; import it manually if you want to retry, such as after
+  importing your subscription inventory. Files larger than the upload limit are not processed.
+- Initial batches support 1, 3, 5, 10, 20 and 25 communities. The default queue is unattempted
+  communities. Follow-up queue contains communities requested but not represented on the
+  saved page; batches contain at most three, and communities missed twice are tried individually.
+  A missing community is not proof of inactivity or unavailability.
+- Old v0.5 observations are retained. v0.5 did not store which communities were missing, so
+  reimport prior saved New pages once to reconstruct attempts (no need to reimport Reddit ZIP).
+- Direct Python users can watch a dedicated existing directory via
+  python -m offline.server --inbox activity-inbox

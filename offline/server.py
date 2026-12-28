@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from . import core
+from .inbox import Inbox
 
 TOKEN = secrets.token_urlsafe(32)
 ROOT = Path(__file__).resolve().parent
@@ -44,13 +45,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_bytes((ROOT/"index.html").read_bytes(),"text/html; charset=utf-8")
             if u.path in ("/ui.js","/style.css"):
                 return self.send_bytes((ROOT/u.path[1:]).read_bytes(),"text/javascript; charset=utf-8" if u.path.endswith(".js") else "text/css; charset=utf-8")
-            if u.path=="/health": return self.json({"ok":True,"version":"0.5.0"})
+            if u.path=="/health": return self.json({"ok":True,"version":"0.6.0"})
             with closing(core.connect(self.server.db_path)) as db:
                 if u.path=="/api/state":
                     feeds=[dict(r) for r in db.execute("""SELECT feeds.*,COUNT(membership.entry_key) AS count FROM feeds LEFT JOIN membership ON feeds.id=membership.feed_id GROUP BY feeds.id ORDER BY name""")]
                     counts={r[0]:r[1] for r in db.execute("SELECT kind,COUNT(*) FROM items WHERE present=1 GROUP BY kind")}
                     history=[dict(r) for r in db.execute("SELECT * FROM imports ORDER BY id DESC LIMIT 20")]
                     return self.json({"token":TOKEN,"entries":core.entry_rows(db),"feeds":feeds,"counts":counts,"imports":history,"engagement_sources":[dict(r) for r in db.execute("SELECT * FROM engagement_sources ORDER BY source")]})
+                if u.path=="/api/inbox":
+                    rows=[dict(r) for r in db.execute("SELECT filename,received_at,outcome,detail FROM inbox_results ORDER BY rowid DESC LIMIT 10")]
+                    count=db.execute("SELECT COUNT(*) FROM inbox_results").fetchone()[0]
+                    return self.json({"enabled":bool(self.server.inbox),"count":count,"recent":rows})
                 if u.path=="/api/items":
                     q=parse_qs(u.query); kind=q.get("kind",["saved post"])[0]
                     if kind not in ("saved post","saved comment","hidden post"): raise ValueError("Unknown item type")
@@ -104,11 +109,18 @@ def main():
     p.add_argument("--host",default="127.0.0.1")
     p.add_argument("--port",type=int,default=8788)
     p.add_argument("--db",default=os.getenv("ORGANIZER_DB","data/organizer.sqlite3"))
+    p.add_argument("--inbox",default=os.getenv("ORGANIZER_INBOX",""))
     a=p.parse_args()
     Path(a.db).parent.mkdir(parents=True,exist_ok=True)
     with closing(core.connect(a.db)): pass
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     server.db_path=a.db
+    server.inbox=None
+    if a.inbox:
+        if not Path(a.inbox).is_dir():
+            raise SystemExit("Configured activity inbox directory does not exist")
+        server.inbox=Inbox(a.inbox,a.db)
+        server.inbox.start()
     print(f"Offline organizer listening on port {a.port}",flush=True)
     server.serve_forever()
 if __name__=="__main__": main()
